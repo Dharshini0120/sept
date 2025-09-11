@@ -1,0 +1,1094 @@
+"use client";
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  Box,
+  Typography,
+  Button,
+  Accordion,
+  AccordionSummary,
+  AccordionDetails,
+  Radio,
+  RadioGroup,
+  FormControlLabel,
+  FormControl,
+  Checkbox,
+  TextField,
+  Chip,
+  CircularProgress,
+  Alert
+} from '@mui/material';
+import {
+  ExpandMore as ExpandMoreIcon,
+  Done as DoneIcon,
+  HourglassBottom as HourglassBottomIcon,
+  ArrowBack as ArrowBackIcon,
+  DoneAll as DoneAllIcon,
+  Info as InfoIcon,
+} from '@mui/icons-material';
+import { useMutation } from '@apollo/client';
+import { UPDATE_ASSESSMENT_MUTATION, UpdateAssessmentData, UpdateAssessmentInput } from '../../../graphql/templates.service';
+import { getTemplatesData } from '../../../utils/templatesStore';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { useLazyQuery } from '@apollo/client';
+import { useSelector } from 'react-redux';
+import { RootState } from '../../../store/store';
+
+import DashboardLayout from '../../../components/layout/DashboardLayout';
+import { GET_ASSESSMENT_QUERY } from '../../../graphql/templates.service';
+
+interface Answer {
+  questionId: string;
+  answer: string | string[];
+  questionText: string;
+  questionType: string;
+  options?: string[];
+  isRequired?: boolean;
+}
+
+interface Section {
+  id: string;
+  name: string;
+  answers: Answer[];
+  isCompleted: boolean;
+  answeredCount?: number;
+  totalCount?: number;
+}
+
+interface AssessmentData {
+  assessmentId: string;
+  userId: string;
+  facilityId: string;
+  service_id: string[];
+  sections: {
+    sectionId: string;
+    sectionName: string;
+    sectionIndex: number;
+    questionnaire: {
+      nodes: Array<{
+        id: string;
+        type: string;
+        data: {
+          question: string;
+          questionType: string;
+          options: string[];
+          isRequired: boolean;
+          optionsData: Array<{
+            text: string;
+            score: string;
+            referralText: string;
+          }>;
+        };
+      }>;
+    };
+    answers: Array<{
+      questionId: string;
+      answer: string | string[];
+      answeredAt: string;
+    }>;
+    progress: {
+      currentQuestionIndex: number;
+      totalQuestionsInSection: number;
+      answeredQuestionsInSection: number;
+    };
+  }[];
+  overallProgress: {
+    currentSectionIndex: number;
+    totalSections: number;
+    overallProgress: number;
+    totalQuestions: number;
+    answeredQuestions: number;
+  };
+}
+
+interface GetAssessmentResponse {
+  getAssessment: {
+    status: string;
+    message: string;
+    statusCode: number;
+    assessment: AssessmentData;
+    error: string | null;
+  };
+}
+
+const AssessmentReview = () => {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const assessmentId = searchParams.get('id');
+
+  // Get user information from Redux store
+  const { user } = useSelector((state: RootState) => state.auth);
+
+  console.log('Component rendered, searchParams:', searchParams);
+  console.log('assessmentId extracted:', assessmentId);
+  
+  const [sections, setSections] = useState<Section[]>([]);
+  const [expandedSection, setExpandedSection] = useState<string>('');
+  
+  // Assessment data state
+  const [userId, setUserId] = useState<string>('');
+  const [facilityId, setFacilityId] = useState<string>('');
+  const [sectionVersionId, setSectionVersionId] = useState<string>('');
+  const [overallProgressPercentage, setOverallProgressPercentage] = useState<number>(0);
+  const [assessmentStatus, setAssessmentStatus] = useState<'completed' | 'inProgress' | 'blocked'>('inProgress');
+
+  // Update assessment mutation
+  const [updateAssessment] = useMutation<UpdateAssessmentData>(UPDATE_ASSESSMENT_MUTATION);
+
+  useEffect(() => {
+    // Load assessment data from templates store first
+    const templatesData = getTemplatesData();
+    console.log('🔍 Templates store data:', templatesData);
+    
+    if (templatesData?.assessment) {
+      const assessmentData = templatesData.assessment;
+      console.log('📊 Assessment data from store:', assessmentData);
+      
+      setUserId(assessmentData.userId || '');
+      setFacilityId(assessmentData.facilityId || '');
+      
+      if (assessmentData.questionnaire && assessmentData.questionnaire.length > 0) {
+        setSectionVersionId(assessmentData.questionnaire[0].sectionVersionId);
+      }
+      
+      // Transform the assessment data to sections format
+      if (assessmentData.sections && assessmentData.sections.length > 0) {
+        const transformedSections = assessmentData.sections.map((section: any) => {
+          const answers = transformQuestionnaireToAnswers(section.questionnaire?.nodes || [], section.answers || []);
+
+          // Calculate completion status based on answered questions
+          const answeredQuestions = answers.filter(answer =>
+            answer.answer &&
+            !(Array.isArray(answer.answer) && answer.answer.length === 0) &&
+            !(typeof answer.answer === 'string' && answer.answer.trim() === '')
+          ).length;
+
+          const totalQuestions = answers.length;
+          const isCompleted = totalQuestions > 0 && answeredQuestions === totalQuestions;
+
+          return {
+            id: section.sectionId || `section-${section.sectionIndex || 0}`,
+            name: section.sectionName || `Section ${(section.sectionIndex || 0) + 1}`,
+            isCompleted,
+            answers,
+            answeredCount: answeredQuestions,
+            totalCount: totalQuestions
+          };
+        }).filter((section: any) => section.answers.length > 0); // Only show sections that have questions
+        
+        console.log('Transformed sections from store:', transformedSections);
+        setSections(transformedSections);
+        
+        if (transformedSections.length > 0) {
+          setExpandedSection(transformedSections[0].id);
+        }
+        setLoading(false);
+        return; // Don't fetch from API if we have data from store
+      } else {
+        setLoading(false);
+        return;
+      }
+    } else {
+      console.log('⚠️ No assessment data found in store');
+    }
+    
+    // Only fetch from API if no data in store
+    if (assessmentId) {
+      fetchAssessmentData();
+    } else {
+      setLoading(false);
+    }
+  }, [assessmentId]);
+
+  const [assessmentData, setAssessmentData] = useState<AssessmentData | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  // GraphQL query to fetch assessment data
+  const [getAssessment, { loading: queryLoading }] = useLazyQuery<GetAssessmentResponse>(
+    GET_ASSESSMENT_QUERY,
+    {
+      variables: { assessmentId },
+      fetchPolicy: 'cache-and-network',
+      onError: () => {
+        setLoading(false);
+      }
+    }
+  )
+
+  const transformQuestionnaireToAnswers = useCallback((nodes: Array<{
+    id: string;
+    data: {
+      question: string;
+      questionType: string;
+      options: string[];
+      isRequired: boolean;
+    };
+  }>, existingAnswers: Array<{
+    questionId: string;
+    answer: string | string[];
+  }>): Answer[] => {
+    // Process ALL questions (both answered and unanswered)
+    const answers: Answer[] = [];
+
+    // Create a map of existing answers for quick lookup
+    const answerMap = new Map();
+    existingAnswers.forEach(answer => {
+      answerMap.set(answer.questionId, answer.answer);
+    });
+
+    // Process all question nodes
+    nodes.forEach((questionNode) => {
+      if (questionNode && questionNode.data && questionNode.data.question) {
+        const existingAnswer = answerMap.get(questionNode.id);
+
+        answers.push({
+          questionId: questionNode.id,
+          questionText: questionNode.data.question,
+          questionType: questionNode.data.questionType || 'text',
+          options: questionNode.data.options || [],
+          isRequired: questionNode.data.isRequired || false,
+          answer: existingAnswer || '' // Empty string for unanswered questions
+        });
+      }
+    });
+
+    return answers;
+  }, []);
+
+  const fetchAssessmentData = useCallback(() => {
+    (async () => {
+      try {
+        console.log('Starting fetchAssessmentData for assessmentId:', assessmentId);
+        setLoading(true);
+        const { data, error } = await getAssessment();
+        
+        console.log('Assessment query result:', { data, error });
+        
+        if (error) {
+          return;
+        }
+        
+        if (data?.getAssessment?.status === 'success' && data.getAssessment.assessment) {
+          const assessment = data.getAssessment.assessment;
+          console.log('Assessment data received:', assessment);
+          console.log('Assessment sections:', assessment.sections);
+          console.log('Assessment sections type:', typeof assessment.sections);
+          console.log('Assessment sections is array:', Array.isArray(assessment.sections));
+          console.log('Assessment overallProgress:', assessment.overallProgress);
+
+          setAssessmentData(assessment);
+
+          // Extract overallProgress from API response
+          if (assessment.overallProgress && assessment.overallProgress.overallProgress !== undefined) {
+            setOverallProgressPercentage(assessment.overallProgress.overallProgress);
+          }
+          
+          // Transform API data to match UI structure
+          const transformedSections = (assessment.sections || [])
+            .filter(section => section.questionnaire?.nodes && section.questionnaire.nodes.length > 0)
+            .map(section => {
+              const answers = transformQuestionnaireToAnswers(section.questionnaire.nodes, section.answers || []);
+
+              // Calculate completion status based on answered questions
+              const answeredQuestions = answers.filter(answer =>
+                answer.answer &&
+                !(Array.isArray(answer.answer) && answer.answer.length === 0) &&
+                !(typeof answer.answer === 'string' && answer.answer.trim() === '')
+              ).length;
+
+              const totalQuestions = answers.length;
+              const isCompleted = totalQuestions > 0 && answeredQuestions === totalQuestions;
+
+              return {
+                id: section.sectionId || `section-${section.sectionIndex || 0}`,
+                name: section.sectionName || `Section ${(section.sectionIndex || 0) + 1}`,
+                isCompleted,
+                answers,
+                answeredCount: answeredQuestions,
+                totalCount: totalQuestions
+              };
+            })
+            .filter(section => section.answers.length > 0); // Only include sections with questions
+          
+          console.log('Transformed sections:', transformedSections);
+          setSections(transformedSections);
+          
+          // Set first section as expanded by default
+          if (transformedSections.length > 0) {
+            setExpandedSection(transformedSections[0].id);
+          }
+        }
+      } catch {
+      } finally {
+        console.log('Setting loading to false');
+        setLoading(false);
+      }
+    })();
+  }, [assessmentId, getAssessment, transformQuestionnaireToAnswers]);
+
+  const getDefaultAnswer = (questionType: string, options: string[]): string | string[] => {
+    switch (questionType) {
+      case 'radio':
+        return options.length > 0 ? options[0] : '';
+      case 'checkbox':
+        return [];
+      case 'text-input':
+      case 'text':
+      case 'textarea':
+        return '';
+      case 'number':
+        return '0';
+      default:
+        return '';
+    }
+  };
+
+  const handleSectionToggle = (sectionId: string) => {
+    setExpandedSection(expandedSection === sectionId ? '' : sectionId);
+  };
+
+  const handleResumeAssessment = () => {
+    if (assessmentId) {
+      router.push(`/assessment/new?id=${assessmentId}`);
+    } else {
+      router.push('/assessment/new');
+    }
+  };
+
+  const handleSubmitAssessment = async () => {
+    if (!assessmentId) {
+      return;
+    }
+
+    // Get userId and facilityId from assessment data or store
+    const currentUserId = userId || assessmentData?.userId || '';
+    const currentFacilityId = facilityId || assessmentData?.facilityId || '';
+
+    console.log('🔍 Assessment data sources:', {
+      assessmentId,
+      userId: currentUserId,
+      facilityId: currentFacilityId,
+      fromStore: { userId, facilityId },
+      fromAssessmentData: { userId: assessmentData?.userId, facilityId: assessmentData?.facilityId }
+    });
+
+    try {
+      console.log('🔄 Submitting assessment...');
+      
+      // Get all answers from sections
+      const allAnswers = sections.flatMap(section => 
+        section.answers.map(answer => {
+          // Extract original question ID from prefixed ID
+          // template-0-1 -> 1, template-1-2 -> 2, etc.
+          // Handle both template-X-Y and template-X-Y-Z formats
+          const originalQuestionId = answer.questionId.replace(/^template-\d+-/, '');
+          
+          console.log(`🔄 Review Question ID transformation: ${answer.questionId} -> ${originalQuestionId}`);
+          
+          return {
+            questionId: originalQuestionId,
+            answer: Array.isArray(answer.answer) ? answer.answer.join(', ') : (answer.answer || ''),
+            answeredAt: new Date().toISOString()
+          };
+        })
+      );
+
+      // Check if any question had a referral end action triggered
+      const referralFlags = JSON.parse(localStorage.getItem('assessmentReferralFlags') || '{}');
+      const hasReferral = Object.keys(referralFlags).some(questionId => 
+        referralFlags[questionId] && referralFlags[questionId].hasReferral
+      );
+      
+      console.log('🔍 Referral flags check:', { referralFlags, hasReferral });
+
+      const status = hasReferral ? 'blocked' : 'completed';
+      console.log(`📊 Status determined: ${status} (hasReferral: ${hasReferral})`);
+      console.log(`📊 Any referral text in optionsData triggers blocked status`);
+
+      // Calculate progress
+      const totalQuestions = allAnswers.length;
+      const answeredQuestions = allAnswers.filter(answer => answer.answer).length;
+      const overallProgress = totalQuestions > 0 ? Math.min(Math.round((answeredQuestions / totalQuestions) * 100), 100) : 100;
+
+      // Create questionnaire section
+      const questionnaireSection = {
+        sectionVersionId: sectionVersionId || '68b18619e0337e146a5230bf',
+        answers: allAnswers,
+        progress: {
+          currentQuestionIndex: totalQuestions - 1,
+          totalQuestionsInSection: totalQuestions,
+          answeredQuestionsInSection: answeredQuestions
+        },
+        status: status as 'blocked' | 'completed' | 'inProgress' // Include section status in API payload
+      };
+
+      // Create overall progress
+      const overallProgressData = {
+        currentSectionIndex: sections.length - 1,
+        totalSections: sections.length,
+        overallProgress,
+        totalQuestions,
+        answeredQuestions
+      };
+
+      const updateInput: UpdateAssessmentInput = {
+        questionnaire: [questionnaireSection],
+        status,
+        overallProgress: overallProgressData
+      };
+
+      console.log('📊 Submit input:', updateInput);
+
+      const result = await updateAssessment({
+        variables: {
+          assessmentId,
+          input: updateInput
+        }
+      });
+
+      console.log('✅ Assessment submitted successfully:', result.data);
+      
+      if (result.data?.updateAssessment.status === 'success') {
+        // Navigate to assessment list
+        router.push('/assessment');
+      }
+
+    } catch {
+    }
+  };
+
+  const getCompletionPercentage = () => {
+    if (!assessmentData) return 0;
+    
+    // Calculate completion percentage based on answered questions vs total questions
+    const totalQuestions = assessmentData.overallProgress.totalQuestions || 0;
+    const answeredQuestions = assessmentData.overallProgress.answeredQuestions || 0;
+    
+    if (totalQuestions === 0) return 0;
+    
+    // Ensure progress never exceeds 100%
+    const percentage = Math.round((answeredQuestions / totalQuestions) * 100);
+    const finalPercentage = Math.min(percentage, 100);
+    return finalPercentage;
+  };
+
+  // Function to get referral text for a selected radio button option
+  const getReferralTextForAnswer = (answer: Answer): string | null => {
+    if (!answer.answer || answer.questionType !== 'radio') return null;
+    
+    // Find the matching option in optionsData
+    if (answer.options && Array.isArray(answer.options)) {
+      const selectedOption = answer.answer;
+      const optionIndex = answer.options.findIndex(option => option === selectedOption);
+      
+      if (optionIndex !== -1 && assessmentData) {
+        // Find the question node in assessment data
+        for (const section of assessmentData.sections) {
+          if (section.questionnaire?.nodes) {
+            const questionNode = section.questionnaire.nodes.find(node => 
+              node.id === answer.questionId || 
+              node.id === answer.questionId.replace(/^template-\d+-/, '')
+            );
+            
+            if (questionNode?.data?.optionsData && questionNode.data.optionsData[optionIndex]) {
+              const referralText = questionNode.data.optionsData[optionIndex].referralText;
+              if (referralText && referralText.trim() !== '') {
+                return referralText;
+              }
+            }
+          }
+        }
+      }
+    }
+    
+    return null;
+  };
+
+  // Function to determine assessment status
+  const determineAssessmentStatus = (): 'completed' | 'inProgress' | 'blocked' => {
+    // Check if any question had a referral end action triggered
+    const referralFlags = JSON.parse(localStorage.getItem('assessmentReferralFlags') || '{}');
+    const hasReferral = Object.keys(referralFlags).some(questionId => 
+      referralFlags[questionId] && referralFlags[questionId].hasReferral
+    );
+    
+    if (hasReferral) {
+      return 'blocked';
+    }
+    
+    // Check if all questions are answered
+    const totalQuestions = sections.reduce((total, section) => total + (section.totalCount || 0), 0);
+    const answeredQuestions = sections.reduce((total, section) => total + (section.answeredCount || 0), 0);
+    
+    if (totalQuestions === 0) {
+      return 'inProgress';
+    }
+    
+    const completionPercentage = (answeredQuestions / totalQuestions) * 100;
+    
+    if (completionPercentage === 100) {
+      return 'completed';
+    }
+    
+    return 'inProgress';
+  };
+
+  // Update assessment status when sections change
+  useEffect(() => {
+    if (sections.length > 0) {
+      const status = determineAssessmentStatus();
+      setAssessmentStatus(status);
+    }
+  }, [sections]);
+
+  // useEffect to fetch assessment data when component mounts
+  useEffect(() => {
+    console.log('useEffect triggered, assessmentId:', assessmentId);
+    console.log('searchParams:', searchParams);
+    
+    if (assessmentId && assessmentId.trim() !== '') {
+      console.log('Fetching assessment data for ID:', assessmentId);
+      fetchAssessmentData();
+    } else if (assessmentId === null) {
+      // Still waiting for searchParams to be available
+      console.log('Still waiting for searchParams to be available');
+      return;
+    } else {
+      // No assessment ID provided in URL
+      setTimeout(() => {
+        router.push('/assessment');
+      }, 2000);
+    }
+  }, [assessmentId, searchParams, fetchAssessmentData, router]);
+
+  // Add timeout to prevent infinite loading
+  useEffect(() => {
+    const timeout = setTimeout(() => {
+      if (loading) {
+        setLoading(false);
+      }
+    }, 10000); // 10 second timeout
+
+    return () => clearTimeout(timeout);
+  }, [loading]);
+
+  const renderAnswer = (answer: Answer) => {
+    // Check if question is unanswered
+    const isUnanswered = !answer.answer ||
+      (Array.isArray(answer.answer) && answer.answer.length === 0) ||
+      (typeof answer.answer === 'string' && answer.answer.trim() === '');
+
+    switch (answer.questionType) {
+      case 'radio':
+        const referralText = getReferralTextForAnswer(answer);
+        return (
+          <Box>
+            <FormControl component="fieldset" disabled>
+              <RadioGroup value={isUnanswered ? '' : answer.answer}>
+                {(answer.options || []).map((option, index) => (
+                  <FormControlLabel
+                    key={index}
+                    value={option}
+                    control={<Radio size="small" sx={{
+                      '&.Mui-checked': {
+                        color: '#3b82f6',
+                      },
+                      '&:hover': {
+                        backgroundColor: 'rgba(59, 130, 246, 0.04)',
+                      },
+                    }} />}
+                    label={option || 'Unknown option'}
+                    sx={{
+                      '& .MuiFormControlLabel-label': {
+                        fontSize: '14px',
+                        color: '#111827'
+                      },
+                      '& .MuiFormControlLabel-label.Mui-disabled': {
+                        color: 'black'
+                      }
+                    }}
+                  />
+                ))}
+              </RadioGroup>
+            </FormControl>
+            {referralText && (
+              <Alert
+                severity="info"
+                icon={<InfoIcon />}
+                sx={{
+                  mt: 2,
+                  '& .MuiAlert-message': {
+                    fontSize: '14px',
+                    fontWeight: 500,
+                    fontFamily: 'var(--font-inter), sans-serif'
+                  }
+                }}
+              >
+                {referralText}
+              </Alert>
+            )}
+          </Box>
+        );
+      case 'checkbox':
+        return (
+          <Box>
+            {isUnanswered ? (
+              // Show all options unchecked for unanswered questions
+              (answer.options || []).map((option, index) => (
+                <FormControlLabel
+                  key={index}
+                  control={<Checkbox checked={false} disabled size="small" />}
+                  label={option || 'Unknown option'}
+                  sx={{
+                    display: 'block',
+                    '& .MuiFormControlLabel-label': {
+                      fontSize: '14px',
+                      color: '#374151'
+                    }
+                  }}
+                />
+              ))
+            ) : (
+              // Show selected answers for answered questions
+              Array.isArray(answer.answer) ? (answer.answer || []).map((item, index) => (
+                <FormControlLabel
+                  key={index}
+                  control={<Checkbox checked={!!item} disabled size="small" />}
+                  label={item || 'Unknown option'}
+                  sx={{
+                    display: 'block',
+                    '& .MuiFormControlLabel-label': {
+                      fontSize: '14px',
+                      color: '#374151'
+                    }
+                  }}
+                />
+              )) : (
+                <FormControlLabel
+                  control={<Checkbox checked={!!answer.answer} disabled size="small" />}
+                  label={answer.answer || 'No answer'}
+                  sx={{
+                    '& .MuiFormControlLabel-label': {
+                      fontSize: '14px',
+                      color: '#374151'
+                    }
+                  }}
+                />
+              )
+            )}
+          </Box>
+        );
+      case 'text-input':
+      case 'text':
+        return (
+          <TextField
+            value={answer.answer || ''}
+            placeholder={isUnanswered ? 'No answer provided' : ''}
+            disabled
+            multiline
+            fullWidth
+            variant="outlined"
+            size="small"
+            sx={{
+              '& .MuiOutlinedInput-root': {
+                backgroundColor: isUnanswered ? '#fef3c7' : '#f9fafb',
+                fontSize: '14px'
+              }
+            }}
+          />
+        );
+      case 'textarea':
+        return (
+          <TextField
+            value={answer.answer || ''}
+            placeholder={isUnanswered ? 'No answer provided' : ''}
+            disabled
+            multiline
+            rows={4}
+            fullWidth
+            variant="outlined"
+            size="small"
+            sx={{
+              '& .MuiOutlinedInput-root': {
+                backgroundColor: isUnanswered ? '#fef3c7' : '#f9fafb',
+                fontSize: '14px'
+              }
+            }}
+          />
+        );
+      case 'number':
+        return (
+          <TextField
+            value={isUnanswered ? '' : (answer.answer || 0)}
+            placeholder={isUnanswered ? 'No answer provided' : ''}
+            disabled
+            type="number"
+            fullWidth
+            variant="outlined"
+            size="small"
+            sx={{
+              '& .MuiOutlinedInput-root': {
+                backgroundColor: isUnanswered ? '#fef3c7' : '#f9fafb',
+                fontSize: '14px'
+              }
+            }}
+          />
+        );
+      default:
+        return (
+          <Typography sx={{
+            fontSize: '14px',
+            color: isUnanswered ? '#92400e' : '#374151',
+            fontStyle: 'italic',
+            backgroundColor: isUnanswered ? '#fef3c7' : 'transparent',
+            padding: isUnanswered ? '8px' : '0',
+            borderRadius: isUnanswered ? '4px' : '0'
+          }}>
+            {answer.answer || 'No answer provided'}
+          </Typography>
+        );
+    }
+  };
+
+  // Show loading while waiting for search params or during data fetch
+  if (assessmentId === null || loading || queryLoading) {
+    return (
+      <DashboardLayout>
+        <Box sx={{ 
+          height: "100%", 
+          backgroundColor: "#f8fafc", 
+          display: "flex",
+          justifyContent: "center",
+          alignItems: "center"
+        }}>
+          <CircularProgress />
+        </Box>
+      </DashboardLayout>
+    );
+  }
+
+  if (!assessmentData) {
+    return (
+      <DashboardLayout>
+        <Box sx={{ 
+          height: "100%", 
+          backgroundColor: "#f8fafc", 
+          display: "flex",
+          flexDirection: "column",
+          justifyContent: "center",
+          alignItems: "center",
+          gap: 2
+        }}>
+          <Typography variant="h6" color="#6b7280">No assessment data found</Typography>
+
+        </Box>
+      </DashboardLayout>
+    );
+  }
+
+  return (
+    <DashboardLayout>
+      <Box sx={{ 
+        height: "100%", 
+        backgroundColor: "#f8fafc", 
+        overflow: "auto",
+        '&::-webkit-scrollbar': {
+          width: '8px',
+        },
+        '&::-webkit-scrollbar-track': {
+          background: '#f1f1f1',
+          borderRadius: '4px',
+        },
+        '&::-webkit-scrollbar-thumb': {
+          background: '#3b82f6',
+          borderRadius: '4px',
+          '&:hover': {
+            background: '#2563eb',
+          },
+        },
+      }}>
+        {/* Sticky Header */}
+        <Box sx={{ backgroundColor: "transparent", position: "sticky", top: 0, zIndex: 10 }}>
+          <Box sx={{ px: 0, pt: 0, pb: 1, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <Box>
+              <Typography variant="h5" fontWeight={600} fontFamily={"var(--font-inter), sans-serif"} sx={{ color: "#111827" }}>
+                Assessment 
+              </Typography>
+              <Typography variant="subtitle1" color="#6c757d" fontFamily={"var(--font-inter), sans-serif"}>
+                {user?.facilityName || 'Medical Facility'} - Started On {new Date().toLocaleDateString('en-US', {
+                  year: 'numeric',
+                  month: 'short',
+                  day: 'numeric'
+                })}
+              </Typography>
+            </Box>
+            <Chip
+              label={`In Progress - ${overallProgressPercentage || Math.min(getCompletionPercentage(), 100)}%`}
+              sx={{
+                backgroundColor: "#faf5e3",
+                color: "#eabf3f",
+                fontWeight: 700,
+                borderRadius: "8px",
+                px: 1.5,
+                height: 32,
+              }}
+            />
+          </Box>
+        </Box>
+
+
+        {/* Main Content Card */}
+        <Box
+          sx={{
+            borderColor: "#e5e7eb",
+            borderRadius: 2,
+            boxShadow: "0 1px 2px rgba(0,0,0,0.04)",
+            mt: 2,
+            display: "flex",
+            flexDirection: "column",
+            backgroundColor: "#fff",
+            border: "1px solid #e5e7eb"
+          }}
+        >
+          {/* Sections */}
+          <Box sx={{ p: 2.5, pt: 3 }}>
+            {sections.length > 0 ? sections.map((section) => (
+              <Accordion
+                key={section.id}
+                expanded={expandedSection === section.id}
+                onChange={() => handleSectionToggle(section.id)}
+                sx={{
+                  mb: 2,
+                  borderRadius: '8px !important',
+                  border: '1px solid #e5e7eb',
+                  boxShadow: 'none',
+                  '&:before': {
+                    display: 'none'
+                  },
+                  '&.Mui-expanded': {
+                    margin: '0 0 16px 0'
+                  }
+                }}
+              >
+                <AccordionSummary
+                  expandIcon={<ExpandMoreIcon sx={{ 
+                    color: section.isCompleted ? '#4cb054' : '#e9b825',
+                    fontSize: '24px'
+                  }} />}
+                  sx={{
+                    backgroundColor: section.isCompleted ? '#f6fbf6' : '#fefbf2',
+                    borderRadius: '8px',
+                    minHeight: '56px',
+                    '&.Mui-expanded': {
+                      borderBottomLeftRadius: 0,
+                      borderBottomRightRadius: 0,
+                      minHeight: '56px',
+                      backgroundColor: section.isCompleted ? '#e4f3e6' : '#fefbf2'
+                    },
+                    '& .MuiAccordionSummary-content': {
+                      alignItems: 'center',
+                      margin: '12px 0'
+                    },
+                    '& .MuiAccordionSummary-content.Mui-expanded': {
+                      margin: '12px 0'
+                    }
+                  }}
+                >
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                    {section.isCompleted ? (
+                      <DoneIcon sx={{ color: '#4cb054', fontSize: '24px' }} />
+                    ) : (
+                      <HourglassBottomIcon sx={{ color: '#e9b825', fontSize: '24px' }} />
+                    )}
+                    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
+                      <Typography sx={{
+                        fontWeight: 600,
+                        fontSize: '16px',
+                        color: section.isCompleted ? '#4cb054' : '#e9b825',
+                        fontFamily: 'var(--font-inter), sans-serif'
+                      }}>
+                        {section.name}
+                      </Typography>
+                      <Typography sx={{
+                        fontSize: '12px',
+                        color: section.isCompleted ? '#4cb054' : '#92400e',
+                        fontFamily: 'var(--font-inter), sans-serif'
+                      }}>
+                        {section.answeredCount || 0} of {section.totalCount || 0} questions answered
+                      </Typography>
+                    </Box>
+                  </Box>
+                </AccordionSummary>
+                <AccordionDetails sx={{
+                  p: 3,
+                  backgroundColor: '#f6fbf6',
+                  maxHeight: '400px',
+                  overflowY: 'auto',
+                  '&::-webkit-scrollbar': {
+                    width: '8px',
+                  },
+                  '&::-webkit-scrollbar-track': {
+                    backgroundColor: '#f1f5f9',
+                    borderRadius: '4px',
+                  },
+                  '&::-webkit-scrollbar-thumb': {
+                    backgroundColor: '#3b82f6',
+                    borderRadius: '4px',
+                    '&:hover': {
+                      backgroundColor: '#2563eb',
+                    },
+                  },
+                  // Firefox scrollbar styling
+                  scrollbarWidth: 'thin',
+                  scrollbarColor: '#3b82f6 #f1f5f9',
+                }}>
+                  {section.answers.length > 0 ? (
+                    <Box>
+                      {section.answers.map((answer, answerIndex) => (
+                        <Box key={answer.questionId} sx={{ mb: 4 }}>
+                          <Typography sx={{
+                            fontSize: "18px",
+                            fontWeight: 600,
+                            mb: 3,
+                            color: "#1f2937",
+                            lineHeight: 1.5,
+                            fontFamily: 'var(--font-inter), sans-serif'
+                          }}>
+                            {answerIndex + 1}. {answer.questionText || 'Question text not available'}
+                            {answer.isRequired && (
+                              <span style={{ color: '#ef4444' }}> *</span>
+                            )}
+                          </Typography>
+                          <Box sx={{ ml: 2 }}>
+                            {renderAnswer(answer)}
+                          </Box>
+                        </Box>
+                      ))}
+                    </Box>
+                  ) : (
+                    <Typography sx={{ 
+                      color: '#6b7280', 
+                      fontStyle: 'italic',
+                      fontFamily: 'var(--font-inter), sans-serif'
+                    }}>
+                      No questions answered in this section yet.
+                    </Typography>
+                  )}
+                </AccordionDetails>
+              </Accordion>
+            )) : (
+              <Box sx={{
+                textAlign: 'center',
+                py: 8,
+                px: 4
+              }}>
+                <Typography sx={{
+                  color: '#6b7280',
+                  fontStyle: 'italic',
+                  fontFamily: 'var(--font-inter), sans-serif',
+                  fontSize: '18px',
+                  mb: 2
+                }}>
+                  No assessment sections found
+                </Typography>
+                <Typography sx={{
+                  color: '#9ca3af',
+                  fontFamily: 'var(--font-inter), sans-serif',
+                  fontSize: '14px',
+                  mb: 3
+                }}>
+                  Please complete the assessment first or check if the assessment ID is correct.
+                </Typography>
+                <Button
+                  variant="outlined"
+                  onClick={() => router.push('/assessment')}
+                  sx={{
+                    borderColor: '#3b82f6',
+                    color: '#3b82f6',
+                    '&:hover': {
+                      borderColor: '#2563eb',
+                      backgroundColor: '#eff6ff'
+                    }
+                  }}
+                >
+                  Go to Assessment
+                </Button>
+              </Box>
+            )}
+          </Box>
+
+          {/* Action Buttons */}
+          <Box sx={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            p: 2.5,
+            borderTop: '1px solid #e5e7eb',
+            backgroundColor: '#fff'
+          }}>
+            <Button
+              onClick={handleResumeAssessment}
+              variant="outlined"
+              startIcon={<ArrowBackIcon />}
+              sx={{
+                textTransform: 'none',
+                fontWeight: 600,
+                borderRadius: '8px',
+                px: 3,
+                py: 1.5,
+                borderColor: '#3b82f6',
+                color: '#3b82f6',
+                fontFamily: 'var(--font-inter), sans-serif',
+                '&:hover': {
+                  borderColor: '#2563eb',
+                  backgroundColor: 'rgba(59, 130, 246, 0.04)'
+                }
+              }}
+            >
+              Resume Assessment
+            </Button>
+
+            <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+              {(assessmentStatus === 'inProgress' || assessmentStatus === 'blocked') && (
+                <Typography sx={{
+                  color: '#ef4444',
+                  fontSize: '12px',
+                  fontWeight: 500,
+                  mb: 1,
+                  fontFamily: 'var(--font-inter), sans-serif'
+                }}>
+                  You still have unanswered questions
+                </Typography>
+              )}
+              <Button
+                onClick={handleSubmitAssessment}
+                variant="contained"
+                disabled={assessmentStatus !== 'completed'}
+                endIcon={<DoneAllIcon />}
+                sx={{
+                  textTransform: 'none',
+                  fontWeight: 600,
+                  borderRadius: '8px',
+                  px: 3,
+                  py: 1.5,
+                  backgroundColor: assessmentStatus === 'completed' ? '#3b82f6' : '#9ca3af',
+                  fontFamily: 'var(--font-inter), sans-serif',
+                  '&:hover': {
+                    backgroundColor: assessmentStatus === 'completed' ? '#2563eb' : '#9ca3af'
+                  },
+                  '&:disabled': {
+                    backgroundColor: '#9ca3af',
+                    color: '#ffffff'
+                  }
+                }}
+              >
+                Complete Assessment
+              </Button>
+            </Box>
+          </Box>
+        </Box>
+      </Box>
+    </DashboardLayout>
+  );
+};
+
+export default AssessmentReview;  
